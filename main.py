@@ -10,10 +10,13 @@ Idea (validated on the 1,440-bar dev window and on eleven 240-bar slices):
     the whole $1,000 is invested. Small slices keep the ladder's own price
     impact near zero.
   * Rotation: once invested, every 15 bars sell a $110 slice of the position,
-    then buy $100 back 8 bars later. At most 9 such pairs. A pair sells a
-    slice that has (usually) appreciated a little and re-buys slightly
-    cheaper after a short pullback; when the trend is up it mostly just
-    rides along at ~93% exposure.
+    then buy the slice's full net proceeds back 8 bars later. At most 9 such
+    pairs. A pair sells a slice that has (usually) appreciated a little and
+    re-buys slightly cheaper after a short pullback; when the trend is up it
+    mostly just rides along at ~93% exposure. Reinvesting the full proceeds
+    (instead of a fixed $100) matters: the old fixed buyback left ~$10 idle
+    per pair, slowly bleeding exposure; the full-proceeds buyback keeps the
+    bot fully invested.
   * No crash stop: on the dev window a trailing stop turned a +$22 win into
     a loss, so the bot rides drawdowns instead (max drawdown stays ~3%).
 
@@ -47,6 +50,8 @@ class LadderBot:
         self.ladder_filled = 0
         self.pairs_done = 0
         self.sold_at = -1        # tradable-bar index of the last slice sell fill
+        self.buyback_notional = BUYBACK_NOTIONAL  # quote units for the next
+        # buyback; set from the slice sell's net proceeds when it fills
 
     def _next_id(self, role):
         self.seq += 1
@@ -64,9 +69,17 @@ class LadderBot:
                         self.ladder_filled += 1
                     elif role == "sell":
                         self.sold_at = self.bar
+                        try:
+                            proceeds = (int(fill.get("notional_quote_units") or 0)
+                                        - int(fill.get("fee_quote_units") or 0))
+                        except (TypeError, ValueError):
+                            proceeds = 0
+                        if proceeds > 0:
+                            self.buyback_notional = proceeds
                     elif role == "buyback":
                         self.pairs_done += 1
                         self.sold_at = -1
+                        self.buyback_notional = BUYBACK_NOTIONAL
                 # Rejected: counters unchanged, the role is simply retried.
                 self.pending = None
                 break
@@ -114,13 +127,16 @@ class LadderBot:
                                  "qty": slice_qty,
                                  "max_slippage_bps": MAX_SLIPPAGE_BPS}]
             return []
-        # A slice is out: buy it back after the delay.
-        if self.bar - self.sold_at >= BUYBACK_DELAY and state.cash >= BUYBACK_NOTIONAL:
-            cid = self._next_id("buyback")
-            self.pending = (cid, "buyback")
-            return [{"side": "buy", "client_id": cid, "symbol": self.symbol,
-                     "notional_quote_units": BUYBACK_NOTIONAL,
-                     "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+        # A slice is out: buy it back after the delay, reinvesting the
+        # slice's full net proceeds (floored at $100, capped by cash on hand).
+        if self.bar - self.sold_at >= BUYBACK_DELAY:
+            amt = max(BUYBACK_NOTIONAL, min(self.buyback_notional, state.cash))
+            if state.cash >= amt:
+                cid = self._next_id("buyback")
+                self.pending = (cid, "buyback")
+                return [{"side": "buy", "client_id": cid, "symbol": self.symbol,
+                         "notional_quote_units": amt,
+                         "max_slippage_bps": MAX_SLIPPAGE_BPS}]
         return []
 
 
